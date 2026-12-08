@@ -4,6 +4,11 @@ on:
     - cron: '0,7,17 17 10 12 *'
     - cron: '0,7,17 19 11 12 *'
   workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Ověřit přílohy bez zveřejnění a bez odebrání
+        type: boolean
+        default: true
 permissions:
   contents: write
 concurrency:
@@ -17,6 +22,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERIFY_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -24,12 +30,18 @@ jobs:
           opens=$(date -u -d '2026-12-10 17:00:00Z' +%s)
           closes=$(date -u -d '2026-12-11 19:00:00Z' +%s)
           now=$(date -u +%s)
-          (( now >= opens )) || exit 0
-          data=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == "skoleni-2026-12")' | jq -sc 'if length == 1 then .[0] else error("Expected one matching release") end')
+          if [[ "$VERIFY_ONLY" != true ]] && (( now < opens )); then exit 0; fi
+          data=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == "skoleni-2026-12" or (.draft and .name == "Pracovní paměť muzea – ChatGPT a Claude"))' | jq -sc 'if length == 1 then .[0] else error("Expected one matching release") end')
           release_id=$(jq -er .id <<< "$data")
-          if (( $(date -u +%s) < closes )); then
+          if [[ "$VERIFY_ONLY" == true ]] || (( $(date -u +%s) < closes )); then
             jq -e --argjson expected "$expected" '([.assets[] | select(.state == "uploaded" and .size > 0) | .name] | sort) == ($expected | sort)' <<< "$data"
-            [[ "$(jq -r .draft <<< "$data")" == false ]] || gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -F draft=false --jq '.draft' | grep -Fx false
+            if [[ "$VERIFY_ONLY" == true ]]; then
+              jq -r '{draft, tag_name, assets: [.assets[] | {name, size, state}]}' <<< "$data"
+              exit 0
+            fi
+            if [[ "$(jq -r .draft <<< "$data")" == true ]]; then
+              gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -f tag_name=skoleni-2026-12 -f target_commitish=main -F draft=false | jq -e '.draft == false and .tag_name == "skoleni-2026-12"'
+            fi
           else
             mapfile -t ids < <(jq -r --argjson expected "$expected" '.assets[] | select(.name as $name | $expected | index($name)) | .id' <<< "$data")
             failed=0
