@@ -1,0 +1,38 @@
+name: Časově omezené stažení muzejního balíčku
+on:
+  schedule:
+    - cron: '0,7,17 17 10 12 *'
+    - cron: '0,7,17 19 11 12 *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: muzeum-release-window
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Zpřístupnit nebo odebrat balíček
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset=muzeum-breclav_pracovni-pamet-chatgpt-v3.zip
+          opens=$(date -u -d '2026-12-10 17:00:00Z' +%s)
+          closes=$(date -u -d '2026-12-11 19:00:00Z' +%s)
+          now=$(date -u +%s)
+          (( now >= opens )) || exit 0
+          data=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == "skoleni-2026-12")' | jq -sc 'if length == 1 then .[0] else error("Expected one matching release") end')
+          release_id=$(jq -er .id <<< "$data")
+          match=$(jq -rc --arg asset "$asset" '.assets | map(select(.name == $asset)) | .[0] // empty' <<< "$data")
+          if (( now < closes )); then
+            [[ -n "$match" ]] || { echo 'Chybí schválený ZIP v konceptu vydání.' >&2; exit 1; }
+            [[ "$(jq -r .draft <<< "$data")" == false ]] || gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -F draft=false --jq '.draft' | grep -Fx false
+          elif [[ -n "$match" ]]; then
+            asset_id=$(jq -er .id <<< "$match")
+            gh api --method DELETE "repos/$GH_REPO/releases/assets/$asset_id"
+            gh api "repos/$GH_REPO/releases/$release_id" | jq -e --arg asset "$asset" 'all(.assets[]; .name != $asset)'
+          fi
